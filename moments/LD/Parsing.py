@@ -307,20 +307,23 @@ def _assign_recombination_rates(
 
 
 def _sparsify_genotype_matrix(G):
+    # Determine if any missing values exist in the whole matrix.
+    missing = np.any(G == -1)
+
+    # Precompute boolean masks for each genotype value for all rows.
+    mask1 = G == 1
+    mask2 = G == 2
+    if missing:
+        mask_m = G == -1
+
+    n_rows = G.shape[0]
     G_dict = {}
-    if np.any(G == -1):
-        missing = True
-    else:
-        missing = False
-    for i in range(len(G)):
+    for i in range(n_rows):
         G_dict[i] = {
-            1: set(np.where(G[i, :] == 1)[0]),
-            2: set(np.where(G[i, :] == 2)[0]),
+            1: set(np.nonzero(mask1[i])[0]),
+            2: set(np.nonzero(mask2[i])[0]),
+            -1: set(np.nonzero(mask_m[i])[0]) if missing else set(),
         }
-        if missing == True:
-            G_dict[i][-1] = set(np.where(G[i, :] == -1)[0])
-        else:
-            G_dict[i][-1] = set()
     return G_dict, missing
 
 
@@ -632,11 +635,6 @@ def _count_types_sparse(
             )
             any_missing = np.logical_or(any_missing, this_missing)
 
-    #    if use_cache == True:
-    #        run loop that computes type_counts cache
-    #    else
-    #        run loop that adds to sums
-
     ## if use_cache is True, type_counts will store the number of times we
     ## see each genotype count configuration within each bin
     ## if use_cache is False, we add to the running total of sums of each
@@ -923,39 +921,184 @@ def _cache_ld_statistics(type_counts, ld_stats, bins, use_genotypes=True, report
     return estimates
 
 
-def _get_ld_stat_sums(type_counts, ld_stats, bins, use_genotypes=True, report=True):
+def _get_ld_stat_sums_v(
+    type_counts,
+    ld_stats,
+    bins,
+    use_genotypes=True,
+    report=True,
+    debug=False,
+    legacy_mode=False,
+):
+    """
+    Compute sums[b][stat] using numpy vectorization where possible.
+
+    :param legacy_mode: If True, structure arrays like the non-vectorized version for comparison
+    """
+    bs = list(zip(bins[:-1], bins[1:]))
+    nbins = len(bs)
+    b_to_index = {b: j for j, b in enumerate(bs)}
+    sums = {b: {} for b in bs}
+
+    expected_length = 9 if use_genotypes else 4
+
+    for stat in ld_stats:
+        if report:
+            print(current_time(), "computing " + stat)
+            sys.stdout.flush()
+
+        # Parse population indices from stat string
+        pop_inds = sorted({int(p) for p in stat.split("_")[1:]})
+        max_pop_ind = max(pop_inds)
+
+        if debug:
+            print(f"\nVectorized - Processing stat: {stat}")
+            print(f"Population indices: {pop_inds}")
+            print(f"Legacy mode: {legacy_mode}")
+
+        # Build arrays for configurations and their counts
+        config_list = []
+        bin_idx_list = []
+        count_list = []
+
+        for b in bs:
+            for cs, cnt in type_counts[b].items():
+                if legacy_mode:
+                    # Match non-vectorized behavior by keeping all populations
+                    # but zeroing out unused ones
+                    this_count = list(cs)
+                    empty_genotypes = tuple([0] * expected_length)
+                    for i in range(len(cs)):
+                        if i not in pop_inds:
+                            this_count[i] = empty_genotypes
+                    config_list.append(tuple(this_count))
+                else:
+                    # Original vectorized behavior - only keep relevant populations
+                    reduced_cs = tuple(cs[i] for i in pop_inds)
+                    config_list.append(reduced_cs)
+
+                bin_idx_list.append(b_to_index[b])
+                count_list.append(cnt)
+
+                if debug and len(config_list) <= 3:
+                    print(f"Sample config - Original: {cs}")
+                    print(
+                        f"Sample config - {'Modified' if legacy_mode else 'Reduced'}: {config_list[-1]}"
+                    )
+                    print(f"Count: {cnt}")
+
+        if not config_list:
+            for b in bs:
+                sums[b][stat] = 0
+            continue
+
+        # Convert to numpy arrays
+        config_arr = np.array(config_list)
+        bin_idx_arr = np.array(bin_idx_list)
+        count_arr = np.array(count_list)
+
+        # Group identical configurations
+        unique_configs, inverse = np.unique(config_arr, axis=0, return_inverse=True)
+
+        if debug:
+            print(f"Number of total configs: {len(config_list)}")
+            print(f"Number of unique configs: {len(unique_configs)}")
+
+        # Aggregate counts per configuration per bin
+        n_unique = len(unique_configs)
+        aggregated_counts = np.zeros((n_unique, nbins), dtype=np.int32)
+        np.add.at(aggregated_counts, (inverse, bin_idx_arr), count_arr)
+
+        if legacy_mode:
+            # Match non-vectorized array structure
+            call_array = np.swapaxes(unique_configs, 0, 1)
+            call_array = np.swapaxes(call_array, 1, 2)
+        else:
+            # Original vectorized array structure
+            call_array = np.zeros(
+                (max_pop_ind + 1, expected_length, n_unique), dtype=np.int64
+            )
+            for i, pop_idx in enumerate(pop_inds):
+                if unique_configs.shape[1] == 1:  # Special case for single population
+                    call_array[pop_idx] = unique_configs[:, 0, :].T
+                else:
+                    call_array[pop_idx] = unique_configs[:, i, :].T
+
+        if debug:
+            print(f"Call array shape: {call_array.shape}")
+            print(f"First few values of call array:\n{call_array[:, :, :3]}")
+
+        # Compute values for each configuration
+        vals = _call_sgc(stat, call_array, use_genotypes)
+
+        if debug:
+            print(f"First few values from _call_sgc: {vals[:3]}")
+
+        # Compute final sums using dot product
+        for j, b in enumerate(bs):
+            sum_val = np.dot(aggregated_counts[:, j], vals)
+            sums[b][stat] = int(sum_val)
+            if debug:
+                print(f"Bin {b} sum: {sum_val}")
+
+    return sums
+
+
+def _get_ld_stat_sums(
+    type_counts, ld_stats, bins, use_genotypes=True, report=True, debug=False
+):
     """
     return sums[b][stat]
     """
-    ### this is super inefficient, just trying to get around memory issues
-
     bs = list(zip(bins[:-1], bins[1:]))
     sums = {}
-    if use_genotypes is True:
-        empty_genotypes = tuple([0] * 9)
-    else:
-        empty_genotypes = tuple([0] * 4)
+    empty_genotypes = tuple([0] * (9 if use_genotypes else 4))
 
     for stat in ld_stats:
-        if report is True:
+        if report:
             print(current_time(), "computing " + stat)
             sys.stdout.flush()
+
+        if debug:
+            print(f"\nNon-vectorized - Processing stat: {stat}")
+
         # set counts of non-used stats to zeros, then take set
         pops_in_stat = sorted(list(set(int(p) for p in stat.split("_")[1:])))
+
+        if debug:
+            print(f"Population indices: {pops_in_stat}")
+
         stat_counts = {}
         for b in bs:
-            for cs in type_counts[b].keys():
+            for cs, cnt in type_counts[b].items():
                 this_count = list(cs)
                 for i in range(len(cs)):
                     if i not in pops_in_stat:
                         this_count[i] = empty_genotypes
+
+                if debug and len(stat_counts) <= 3:
+                    print(f"Sample config - Original: {cs}")
+                    print(f"Sample config - Modified: {tuple(this_count)}")
+                    print(f"Count: {cnt}")
+
                 stat_counts.setdefault(tuple(this_count), defaultdict(int))
-                stat_counts[tuple(this_count)][b] += type_counts[b][cs]
+                stat_counts[tuple(this_count)][b] += cnt
+
+        if debug:
+            print(f"Number of unique configurations: {len(stat_counts)}")
 
         all_counts = np.array(list(stat_counts.keys()))
         all_counts = np.swapaxes(all_counts, 0, 1)
         all_counts = np.swapaxes(all_counts, 1, 2)
+
+        if debug:
+            print(f"All counts array shape: {all_counts.shape}")
+            print(f"First few values of all_counts:\n{all_counts[:, :, :3]}")
+
         vals = _call_sgc(stat, all_counts, use_genotypes)
+
+        if debug:
+            print(f"First few values from _call_sgc: {vals[:3]}")
 
         estimates = {}
         for v, ii in zip(vals, range(len(all_counts[0, 0]))):
@@ -964,9 +1107,13 @@ def _get_ld_stat_sums(type_counts, ld_stats, bins, use_genotypes=True, report=Tr
 
         for b in bs:
             sums.setdefault(b, {})
-            sums[b][stat] = 0
+            sum_val = 0
             for cs in stat_counts:
-                sums[b][stat] += stat_counts[cs][b] * estimates[cs]
+                sum_val += stat_counts[cs][b] * estimates[cs]
+            sums[b][stat] = sum_val
+
+            if debug:
+                print(f"Bin {b} sum: {sum_val}")
 
     return sums
 
@@ -1048,11 +1195,6 @@ def _get_H_statistics(
                     * ac_subpop_filt[pop2][:, 1]
                     / (ac_subpop_filt[pop1][:, 0] + ac_subpop_filt[pop1][:, 1])
                     / (ac_subpop_filt[pop2][:, 0] + ac_subpop_filt[pop2][:, 1])
-                    + 1.0
-                    * ac_subpop_filt[pop1][:, 1]
-                    * ac_subpop_filt[pop2][:, 0]
-                    / (ac_subpop_filt[pop1][:, 0] + ac_subpop_filt[pop1][:, 1])
-                    / (ac_subpop_filt[pop2][:, 0] + ac_subpop_filt[pop2][:, 1])
                 )
             Hs[(pop1, pop2)] = H
 
@@ -1073,6 +1215,7 @@ def _get_reported_stats(
     use_cache=True,
     stats_to_compute=None,
     ac_filter=True,
+    use_vectorized=True,
 ):
     ### build wrapping function that can take use_cache = True or False
     # now if bins is empty, we only return heterozygosity statistics
@@ -1100,14 +1243,24 @@ def _get_reported_stats(
             use_cache=use_cache,
         )
 
-        sums = _get_ld_stat_sums(
-            type_counts,
-            stats_to_compute[0],
-            bins,
-            use_genotypes=use_genotypes,
-            report=report,
-        )
-
+        if use_vectorized:
+            sums = _get_ld_stat_sums_v(
+                type_counts,
+                stats_to_compute[0],
+                bins,
+                use_genotypes=use_genotypes,
+                report=report,
+                debug=True,
+            )
+        else:
+            sums = _get_ld_stat_sums(
+                type_counts,
+                stats_to_compute[0],
+                bins,
+                use_genotypes=use_genotypes,
+                report=report,
+                debug=True,
+            )
     else:
         sums = _count_types_sparse(
             genotypes,
@@ -1180,6 +1333,7 @@ def compute_ld_statistics(
     report=True,
     report_spacing=1000,
     use_cache=True,
+    use_vectorized=True,
 ):
     """
     Computes LD statistics for a given VCF. Binning can be done by base pair
@@ -1295,6 +1449,7 @@ def compute_ld_statistics(
         report_spacing=report_spacing,
         use_cache=use_cache,
         ac_filter=ac_filter,
+        use_vectorized=use_vectorized,
     )
 
     return reported_stats
